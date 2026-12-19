@@ -1,0 +1,224 @@
+---
+title: "Quarter-Adjusted Damped Holt Revenue Forecast"
+author: "Alexander Van Voorhis"
+format:
+  html:
+    toc: true
+    code-fold: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+## Model Overview
+
+This report implements a calendar-adjusted, quarter-aware damped Holt forecasting engine evaluated via strict expanding-window walk-forward validation (no future data leakage).
+
+* **Daily shipping pace:** Strips out weekends and non-shipping holidays so months with 20 vs. 23 shipping days compare cleanly.
+* **Damped trend:** Tracks growth momentum while tapering the slope further out to prevent unrealistic 12-month spikes.
+* **Quarterly rhythm:** Captures recurring 3-step intra-quarter seasonality (quarter-start lift, mid-quarter baseline, quarter-end dip).
+* **Blind walk-forward backtest:** Every tested month is predicted strictly from prior closed months; all seasonality and trend parameters are re-estimated inside each loop step.
+
+```{r}
+#| label: setup
+library(dplyr)
+library(readr)
+library(lubridate)
+library(purrr)
+library(ggplot2)
+library(scales)
+library(knitr)
+
+# Toggle synthetic mode for public reproducibility (set FALSE for local CSV/XLSX)
+use_synthetic <- TRUE
+
+data_dir <- "data"
+log_file <- file.path(data_dir, "revenue_forecast_log.csv")
+r12_file <- file.path(data_dir, "rolling_12m_forecast.csv")
+
+# Non-shipping US holidays (example calendar)
+us_holidays <- as.Date(c(
+  "2024-11-28", "2024-11-29", "2024-12-24", "2024-12-25",
+  "2025-01-01", "2025-05-26", "2025-07-04", "2025-09-01",
+  "2025-11-27", "2025-11-28", "2025-12-24", "2025-12-25",
+  "2026-01-01", "2026-05-25", "2026-07-03", "2026-09-07",
+  "2026-11-26", "2026-11-27", "2026-12-24", "2026-12-25",
+  "2026-12-31", "2027-01-01", "2027-05-31", "2027-07-05",
+  "2027-09-06", "2027-11-25", "2027-11-26", "2027-12-24"
+))
+
+# Counts business shipping days from start_date through end_date (default: month end)
+count_work_days <- function(start_date, end_date = NULL) {
+  if (is.null(end_date)) {
+    end_date <- ceiling_date(start_date, "month") - days(1)
+  }
+  if (is.na(start_date) || is.na(end_date) || start_date > end_date) return(0L)
+  days_seq <- seq.Date(start_date, end_date, by = "day")
+  sum(!(wday(days_seq) %in% c(1, 7)) & !(days_seq %in% us_holidays))
+}
+```
+
+```{r}
+#| label: load-data
+# Target forecast month (override for historical replay)
+live_month     <- as.Date("2026-12-01")
+live_month_end <- ceiling_date(live_month, "month") - days(1)
+
+if (use_synthetic) {
+  set.seed(42)
+  months_seq <- seq.Date(as.Date("2024-10-01"), as.Date("2026-11-01"), by = "month")
+  n_m <- length(months_seq)
+
+  # Synthetic B2B distribution profile: rising daily pace + quarterly rhythm
+  q_pos_true <- ((month(months_seq) - 1) %% 3) + 1
+  q_mult     <- c(1.05, 1.00, 0.95)[q_pos_true]
+  base_daily <- seq(240000, 470000, length.out = n_m) * q_mult * rnorm(n_m, 1, 0.06)
+
+  crm_hist <- tibble(
+    month_start     = months_seq,
+    month_work_days = map_dbl(months_seq, count_work_days),
+    rev_per_day     = base_daily,
+    rev             = rev_per_day * month_work_days,
+    release_per_day = rev_per_day * runif(n_m, 0.55, 0.70),
+    spot_per_day    = rev_per_day - release_per_day,
+    pnl_to_crm      = 1.0
+  )
+
+  # Synthetic mid-month snapshot
+  as_of_date   <- as.Date("2026-12-15")
+  live_mtd_rev <- 5550000
+  open_summary <- tibble(
+    open_past_due       = 320000,
+    open_due_this_month = 8700000,
+    open_future_backlog = 14200000,
+    open_total          = 23220000
+  )
+} else {
+  stop("Wire local ETL paths (closed history, line-level sales, open orders) here.")
+}
+```
+
+```{r}
+#| label: model-experimentation
+# 1. EWMA Baseline
+calc_ewma <- function(daily_pace, alpha = 0.55) {
+  Reduce(function(prev_avg, next_val) {
+    alpha * next_val + (1 - alpha) * prev_avg
+  }, daily_pace)
+}
+
+# 2. Damped-Trend Holt (returns h-step ahead vector)
+calc_holt_damped <- function(y, alpha = 0.50, beta = 0.25, phi = 0.85, h = 1) {
+  y <- y[!is.na(y)]
+  n <- length(y)
+  if (n == 0) return(rep(NA_real_, h))
+  if (n == 1) return(rep(y[1], h))
+
+  level <- y[1]
+  trend <- mean(diff(y[1:min(3, n)]))
+
+  for (t in 2:n) {
+    prev_level <- level
+    level <- alpha * y[t] + (1 - alpha) * (prev_level + phi * trend)
+    trend <- beta * (level - prev_level) + (1 - beta) * phi * trend
+  }
+
+  level + cumsum(phi^(1:h)) * trend
+}
+
+# 3. 3-Bucket Quarter-Position Factor (estimated strictly on training window)
+calc_q_idx <- function(df) {
+  t_idx <- seq_len(nrow(df))
+  trend <- fitted(lm(df$rev_per_day ~ t_idx))
+  ratio <- df$rev_per_day / pmax(trend, 1)
+  q_pos <- ((month(df$month_start) - 1) %% 3) + 1
+  idx   <- tapply(ratio, q_pos, mean, na.rm = TRUE)
+  pmin(pmax(idx / mean(idx, na.rm = TRUE), 0.85), 1.15)
+}
+
+# Strict Expanding-Window Walk-Forward Backtest (closed 2026 months)
+test_rows <- which(crm_hist$month_start >= as.Date("2026-01-01"))
+
+backtest <- map_dfr(test_rows, function(i) {
+  prior_df   <- crm_hist[1:(i - 1), ]
+  prior_pace <- prior_df$rev_per_day
+  work_days  <- crm_hist$month_work_days[i]
+  actual     <- crm_hist$rev[i]
+
+  # Baselines
+  fcst_ewma <- calc_ewma(prior_pace, alpha = 0.55) * work_days
+  fcst_3m   <- mean(tail(prior_pace, 3)) * work_days
+
+  # Fixed Damped-Trend Holt
+  fcst_holt_fix <- calc_holt_damped(prior_pace, alpha = 0.50, beta = 0.25, phi = 0.85, h = 1) * work_days
+
+  # Quarter-Adjusted Damped-Trend Holt (Champion)
+  q_idx       <- calc_q_idx(prior_df)
+  prior_q     <- ((month(prior_df$month_start) - 1) %% 3) + 1
+  target_q    <- ((month(crm_hist$month_start[i]) - 1) %% 3) + 1
+  deseas_pace <- prior_pace / as.numeric(q_idx[prior_q])
+  fcst_qholt  <- calc_holt_damped(deseas_pace, 0.50, 0.25, 0.85, h = 1) *
+    as.numeric(q_idx[target_q]) * work_days
+
+  # Split-Stream Holt (Release + Spot)
+  prior_ops <- prior_df |> filter(!is.na(release_per_day), !is.na(spot_per_day))
+  if (nrow(prior_ops) >= 4) {
+    ratio_adj  <- median(tail(prior_ops$pnl_to_crm, 3), na.rm = TRUE)
+    fcst_rel   <- calc_holt_damped(prior_ops$release_per_day, 0.50, 0.25, 0.85, h = 1)
+    fcst_spot  <- calc_holt_damped(prior_ops$spot_per_day, 0.50, 0.25, 0.85, h = 1)
+    fcst_split <- (fcst_rel + fcst_spot) * ratio_adj * work_days
+  } else {
+    fcst_split <- fcst_holt_fix
+  }
+
+  tibble(
+    month_start   = crm_hist$month_start[i],
+    work_days     = work_days,
+    actual_rev    = actual,
+    fcst_ewma     = fcst_ewma,
+    fcst_3m       = fcst_3m,
+    fcst_holt_fix = fcst_holt_fix,
+    fcst_qholt    = fcst_qholt,
+    fcst_split    = fcst_split,
+    err_ewma      = (fcst_ewma - actual) / actual,
+    err_3m        = (fcst_3m - actual) / actual,
+    err_holt_fix  = (fcst_holt_fix - actual) / actual,
+    err_qholt     = (fcst_qholt - actual) / actual,
+    err_split     = (fcst_split - actual) / actual
+  )
+})
+
+# Standardized Accuracy Scorecard
+score_model <- function(fcst, actual, label) {
+  err <- (fcst - actual) / actual
+  tibble(
+    Model      = label,
+    Months     = length(actual),
+    MAPE       = mean(abs(err)),
+    WMAPE      = sum(abs(fcst - actual)) / sum(actual),
+    Median_APE = median(abs(err)),
+    Max_Miss   = max(abs(err)),
+    Bias_MPE   = mean(err)
+  )
+}
+
+accuracy_summary <- bind_rows(
+  score_model(backtest$fcst_ewma,     backtest$actual_rev, "EWMA (0.55) [Baseline]"),
+  score_model(backtest$fcst_3m,       backtest$actual_rev, "3-Month Moving Avg"),
+  score_model(backtest$fcst_holt_fix, backtest$actual_rev, "Holt Damped (0.50/0.25/0.85)"),
+  score_model(backtest$fcst_qholt,    backtest$actual_rev, "Quarter-Adj Holt"),
+  score_model(backtest$fcst_split,    backtest$actual_rev, "Split-Stream Holt (Release + Spot)")
+) |>
+  arrange(MAPE)
+
+kable(
+  accuracy_summary |> mutate(across(MAPE:Bias_MPE, ~ percent(.x, accuracy = 0.1))),
+  caption = "Walk-Forward Validation Scorecard"
+)
+```
+
+```{r}
+#| label: forecast-rolling-12m
+# Pull champion accuracy metrics
+champ_stats
